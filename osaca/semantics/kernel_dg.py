@@ -4,6 +4,7 @@ import copy
 from enum import Enum
 import time
 from itertools import chain, groupby
+import math
 from multiprocessing import Manager, Process, cpu_count
 
 import networkx as nx
@@ -265,7 +266,14 @@ class KernelDG(nx.DiGraph):
         """Find and return critical path after the creation of a directed graph."""
         max_latency_instr = max(self.kernel, key=lambda k: k.latency)
         if nx.algorithms.dag.is_directed_acyclic_graph(self.dg):
-            longest_path = nx.algorithms.dag.dag_longest_path(self.dg, weight="latency")
+            longest_paths = list(self.all_dag_longest_paths(self.dg, weight="latency"))
+            if len(longest_paths) == 1:
+                longest_path = longest_paths[0]
+            else:
+                # try to avoid implicit loads
+                longest_path = sorted(
+                    longest_paths, key=lambda lp: len([x for x in lp if isinstance(x, int)])
+                )[-1]
             # TODO verify that we can remove the next two lince due to earlier initialization
             for line_number in longest_path:
                 self._get_node_by_lineno(self.dg, line_number).latency_cp = 0
@@ -275,6 +283,14 @@ class KernelDG(nx.DiGraph):
                 node = self._get_node_by_lineno(self.dg, s)
                 node.latency_cp = self.dg.edges[(s, d)]["latency"]
                 path_latency += node.latency_cp
+            # check if first instruction has implicit load instruction
+            if isinstance(longest_path[0], float):
+                # add load latency to critical path
+                s, d = next(nx.utils.pairwise(longest_path))
+                node = self._get_node_by_lineno(self.dg, s)
+                node.latency_cp = 0
+                node = self._get_node_by_lineno(self.dg, d)
+                node.latency_cp += self.dg.edges[(s, d)]["latency"]
             # add latency for last instruction
             node = self._get_node_by_lineno(self.dg, longest_path[-1])
             node.latency_cp = node.latency
@@ -483,10 +499,8 @@ class KernelDG(nx.DiGraph):
                     # Unknown change occurred
                     continue
                 if (
-                    mem.base.prefix
-                    if mem.base.prefix is not None
-                    else "" + mem.base.name != base_change["name"]
-                ):
+                    mem.base.prefix if mem.base.prefix is not None else ""
+                ) + mem.base.name != base_change["name"]:
                     # base registers do not match
                     continue
                 addr_change += base_change["value"]
@@ -509,10 +523,8 @@ class KernelDG(nx.DiGraph):
                     # scale factors do not match
                     continue
                 if (
-                    mem.index.prefix
-                    if mem.index.prefix is not None
-                    else "" + mem.index.name != index_change["name"]
-                ):
+                    mem.index.prefix if mem.index.prefix is not None else ""
+                ) + mem.index.name != index_change["name"]:
                     # index registers do not match
                     continue
                 addr_change += index_change["value"] * src.scale
@@ -702,3 +714,51 @@ class KernelDG(nx.DiGraph):
             nx.drawing.nx_agraph.write_dot(graph, filepath)
         else:
             nx.drawing.nx_agraph.write_dot(graph, "osaca_dg.dot")
+
+    @staticmethod
+    def all_dag_longest_paths(G, weight="weight", default_weight=1, topo_order=None):
+        """
+        Yield every longest path in DAG G (same rules as nx.dag_longest_path).
+
+        :param G: A directed acyclic graph (DAG)
+        :type G: :class:`~nx.DiGraph`
+        :param weight: Edge data key to use for weight
+        :type weight: str, optional
+        :param default_weight: The weight of edges that do not have a weight attribute
+        :type default_weight: int, optional
+        :param topo_order: A topological order for `G` (if None, the function will compute one)
+        :type topo_order: list or tuple, optional
+        :returns: `generator` of all longest paths
+        """
+        if not G:
+            return
+        if topo_order is None:
+            topo_order = nx.topological_sort(G)
+
+        dist = {}  # v -> length of the longest path ending in v
+        preds = {}  # v -> every predecessor u that gives that length
+        for v in topo_order:
+            best, best_us = None, []
+            for u, data in G.pred[v].items():
+                d = dist[u] + data.get(weight, default_weight)
+                if best is None or (d > best and not math.isclose(d, best)):
+                    best, best_us = d, [u]
+                elif math.isclose(d, best):
+                    best_us.append(u)
+            if best is None or best < 0:  # no useful predecessor: a path starts at v
+                best, best_us = 0, []
+            dist[v], preds[v] = best, best_us
+
+        max_len = max(dist.values())
+        ends = [v for v, d in dist.items() if math.isclose(d, max_len)]
+
+        # walk back from every end node through every tied predecessor
+        stack = [[v] for v in ends]
+        while stack:
+            partial = stack.pop()
+            us = preds[partial[-1]]
+            if not us:
+                yield partial[::-1]
+            else:
+                for u in us:
+                    stack.append(partial + [u])
