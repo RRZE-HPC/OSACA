@@ -262,9 +262,10 @@ class TestParserX86Intel(unittest.TestCase):
         self.assertEqual(parsed_19.mnemonic, "vsubsd")
         self.assertEqual(parsed_19.operands[0], RegisterOperand(name="XMM12"))
         self.assertEqual(parsed_19.operands[1], RegisterOperand(name="XMM12"))
-        self.assertEqual(parsed_19.operands[2],
-                         MemoryOperand(base=RegisterOperand(name="RAX"),
-                                       index=RegisterOperand(name="RDX")))
+        self.assertEqual(
+            parsed_19.operands[2],
+            MemoryOperand(base=RegisterOperand(name="RAX"), index=RegisterOperand(name="RDX")),
+        )
 
     def test_parse_line(self):
         line_comment = "; -- Begin  main"
