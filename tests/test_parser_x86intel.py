@@ -314,6 +314,47 @@ class TestParserX86Intel(unittest.TestCase):
         self.assertEqual(self.parser.parse_register(register_str_3), parsed_reg_3)
         self.assertEqual(self.parser.parse_register(register_str_4), parsed_reg_4)
 
+    def test_parse_scale_before_index(self):
+        for scale_first, index_first in [
+            ("[rcx + 4*rax]", "[rcx + rax*4]"),
+            ("[8*rdi]", "[rdi*8]"),
+            ("[8*rdi + 16]", "[rdi*8 + 16]"),
+            ("[rcx + 4*rax - 32]", "[rcx + rax*4 - 32]"),
+            ("[16 + 4*rax]", "[16 + rax*4]"),
+            ("[16 + rcx + 4*zmm26]", "[16 + rcx + zmm26*4]"),
+        ]:
+            with self.subTest(scale_first=scale_first):
+                self.assertEqual(
+                    self.parser.parse_line("\tlea\trax, " + scale_first).operands,
+                    self.parser.parse_line("\tlea\trax, " + index_first).operands,
+                )
+
+    def test_parse_masking(self):
+        parsed_1 = self.parser.parse_line("\tvmovups\tYMMWORD PTR [r10+rax*8]{k1}, ymm1")
+        parsed_2 = self.parser.parse_line("\tvmovups\tzmm1{k2}{z}, ZMMWORD PTR .LC0[rip]")
+        parsed_3 = self.parser.parse_line("\tvmovups\tymm7{k1}, YMMWORD PTR [r10]")
+        parsed_4 = self.parser.parse_line("\tvcmpps\tk1{k2}, zmm0, zmm1{sae}, 1")
+
+        self.assertEqual(
+            parsed_1.operands[0],
+            MemoryOperand(
+                base=RegisterOperand(name="R10"),
+                index=RegisterOperand(name="RAX"),
+                scale=8,
+                mask=RegisterOperand(name="k1"),
+            ),
+        )
+        self.assertEqual(
+            parsed_2.operands[0],
+            RegisterOperand(name="ZMM1", mask=RegisterOperand(name="k2"), zeroing=True),
+        )
+        self.assertEqual(
+            parsed_3.operands[0],
+            RegisterOperand(name="YMM7", mask=RegisterOperand(name="k1")),
+        )
+        self.assertEqual(parsed_4.operands[0], IdentifierOperand(name="k1"))
+        self.assertEqual(parsed_4.operands[2].name, "ZMM1")
+
     def test_parse_file1(self):
         parsed = self.parser.parse_file(self.triad_code)
         self.assertEqual(parsed[0].line_number, 1)
