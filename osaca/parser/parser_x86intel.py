@@ -293,7 +293,12 @@ class ParserX86Intel(ParserX86):
             | pp.Combine(pp.CaselessLiteral("YMM") + pp.Word(pp.nums))
             | pp.Combine(pp.CaselessLiteral("ZMM") + pp.Word(pp.nums))
         ).setResultsName("name") + pp.Optional(
-            pp.Literal("{") + pp.Word(pp.alphanums).setResultsName("mask") + pp.Literal("}")
+            pp.Literal("{")
+            + pp.Word(pp.alphanums).setResultsName("mask")
+            + pp.Literal("}")
+            + pp.Optional(
+                pp.Literal("{") + pp.Literal("z").setResultsName("zeroing") + pp.Literal("}")
+            )
         )
         segment_register = (
             pp.CaselessKeyword("CS")
@@ -337,6 +342,10 @@ class ParserX86Intel(ParserX86):
             index_register.setResultsName("index")
             + pp.Literal("*")
             + scale.setResultsName("scale")
+        ) | (
+            scale.setResultsName("scale")
+            + pp.Literal("*")
+            + index_register.setResultsName("index")
         )
         indexed = pp.Group(short_indexed ^ long_indexed).setResultsName("indexed")
         operator = pp.Word("+-", exact=1)
@@ -383,11 +392,16 @@ class ParserX86Intel(ParserX86):
         # The ASM86 manual has weird expressions on page 130 (displacement outside of the register
         # expression, multiple register expressions).  Let's ignore those for now, but see
         # https://stackoverflow.com/questions/71540754/why-sometimes-use-offset-flatlabel-and-sometimes-not.
+        # A memory operand may have an AVX-512 opmask, but not {z}, which is only for registers.
+        opmask = pp.Literal("{") + pp.Regex("[kK][0-7]").setResultsName("mask") + pp.Literal("}")
         address_expression = pp.Group(
-            self.register.setResultsName("segment") + pp.Literal(":") + immediate
-            ^ immediate + register_expression
-            ^ register_expression
-            ^ identifier + pp.Optional(operator + immediate)
+            (
+                self.register.setResultsName("segment") + pp.Literal(":") + immediate
+                ^ immediate + register_expression
+                ^ register_expression
+                ^ identifier + pp.Optional(operator + immediate)
+            )
+            + pp.Optional(opmask)
         ).setResultsName("address_expression")
 
         offset_expression = pp.Group(
@@ -673,6 +687,7 @@ class ParserX86Intel(ParserX86):
         return RegisterOperand(
             name=operand.name,
             mask=RegisterOperand(name=operand.mask) if "mask" in operand else None,
+            zeroing="zeroing" in operand,
         )
 
     def process_register_expression(self, register_expression):
@@ -719,14 +734,20 @@ class ParserX86Intel(ParserX86):
             if "identifier" in address_expression
             else None
         )
+        mask = (
+            RegisterOperand(name=address_expression.mask) if "mask" in address_expression else None
+        )
         if register_expression:
+            register_expression.mask = mask
             if immediate_operand:
                 register_expression.offset = immediate_operand
             if data_type:
                 register_expression.data_type = data_type
             return register_expression
         elif segment:
-            return MemoryOperand(base=segment, offset=immediate_operand, data_type=data_type)
+            return MemoryOperand(
+                base=segment, offset=immediate_operand, mask=mask, data_type=data_type
+            )
         elif identifier:
             if immediate_operand:
                 identifier.offset = immediate_operand
@@ -734,9 +755,9 @@ class ParserX86Intel(ParserX86):
                 # An address expression without a data type or an offset is just an identifier.
                 # This matters for jumps.
                 return identifier
-            return MemoryOperand(offset=identifier, data_type=data_type)
+            return MemoryOperand(offset=identifier, mask=mask, data_type=data_type)
         else:
-            return MemoryOperand(base=immediate_operand, data_type=data_type)
+            return MemoryOperand(base=immediate_operand, mask=mask, data_type=data_type)
 
     def process_offset_expression(self, offset_expression):
         # TODO: Record that this is an offset expression.
